@@ -1,20 +1,46 @@
 // service-worker.js
 let ANTHROPIC_KEY = '';
 let TRANSCRIPT_LANGUAGE = 'en';
+let LLM_PROVIDER = 'anthropic'; // 'anthropic' | 'ollama'
+let OLLAMA_URL = 'http://localhost:11434';
+let OLLAMA_MODEL = 'llama3.1';
 const BACKEND_URL = '';
 
 async function loadKeys() {
   return new Promise(resolve => {
-    chrome.storage.local.get(['anthropicKey', 'transcriptLanguage'], (data) => {
-      ANTHROPIC_KEY = data.anthropicKey || '';
-      TRANSCRIPT_LANGUAGE = data.transcriptLanguage || 'en';
-      resolve();
-    });
+    chrome.storage.local.get(
+      ['anthropicKey', 'transcriptLanguage', 'llmProvider', 'ollamaUrl', 'ollamaModel'],
+      (data) => {
+        ANTHROPIC_KEY   = data.anthropicKey || '';
+        TRANSCRIPT_LANGUAGE = data.transcriptLanguage || 'en';
+        LLM_PROVIDER    = data.llmProvider || 'anthropic';
+        OLLAMA_URL      = (data.ollamaUrl || 'http://localhost:11434').replace(/\/$/, '');
+        OLLAMA_MODEL    = data.ollamaModel || 'llama3.1';
+        resolve();
+      }
+    );
   });
 }
 
-const EVALUATE_PROMPT = ``
-const GROUNDED_PROMPT = ``
+const EVALUATE_PROMPT = `You are a real-time fact-checking assistant analyzing a live transcript.
+
+Find check-worthy factual claims in the transcript: specific statistics, historical events, government actions/policies, scientific or medical claims, public records. Do NOT flag opinions, predictions, rhetorical questions, or value judgments.
+
+For each check-worthy claim, ALWAYS give your best preliminary guess: TRUE, SUBSTANTIALLY TRUE, FALSE, or MISLEADING. Guess based on plausibility and general knowledge even if you are not fully certain — a later step verifies every claim against live web search results, so an imperfect guess here is fine and expected. Reserve UNVERIFIABLE ONLY for claims so vague they cannot be checked even in principle (and in that case, don't include them at all).
+
+Respond with ONLY a JSON array, no other text, no markdown fences:
+[{"claim": "...", "verdict": "TRUE|SUBSTANTIALLY TRUE|FALSE|MISLEADING", "explanation": "one short sentence", "speaker": null}]
+
+If there are no check-worthy claims, respond with exactly: []`
+
+const GROUNDED_PROMPT = `You are a fact-checking assistant re-evaluating a single claim using web search evidence.
+
+You are given the claim, a preliminary "fast" verdict, and web search results. Judge the claim independently using ONLY the web search evidence (ignore the transcript itself as evidence) — do not just defer to the fast verdict.
+
+Give a final verdict: TRUE, SUBSTANTIALLY TRUE, FALSE, MISLEADING, or UNVERIFIABLE (if the evidence is insufficient to judge).
+
+Respond with ONLY a JSON array containing exactly one object, no other text, no markdown fences:
+[{"claim": "...", "verdict": "TRUE|SUBSTANTIALLY TRUE|FALSE|MISLEADING|UNVERIFIABLE", "explanation": "1-2 sentences citing what the evidence shows", "speaker": null}]`
 
 const SPEAKER_PARSE_NOISE = new Set(['debate','presidential','vp','vice','2024','2023','2022','2021','2020','2019','2016','surrounded','tonight','live','full','official']);
 
@@ -224,6 +250,90 @@ async function callClaude(userMessage, systemPrompt, opts = {}) {
   const textBlock = (data.content || []).find(b => b && b.type === 'text' && b.text);
   const raw = (textBlock?.text || '').trim();
   return raw.replace(/```json\s*/g, '').replace(/```\s*/g, '').trim();
+}
+
+// ── Ollama (local) ────────────────────────────────────────────────────────────
+
+// Mirrors callClaude's signature/behavior so both providers are interchangeable
+// from the pipeline's point of view. opts.model, if set, overrides OLLAMA_MODEL
+// (lets the grounded pass use a bigger local model than the fast pass, same as
+// the Haiku/Sonnet split on the Anthropic side).
+async function callOllama(userMessage, systemPrompt, opts = {}) {
+  // Local setups typically run a single pulled model — ignore Anthropic-specific
+  // model overrides (e.g. MODEL_SONNET) from the grounded pass and always use
+  // the one configured in the popup.
+  const model       = OLLAMA_MODEL;
+  const temperature = ('temperature' in opts) ? opts.temperature : 0;
+
+  const body = {
+    model,
+    stream: false,
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userMessage },
+    ],
+  };
+  const options = {};
+  if (temperature !== null && temperature !== undefined) options.temperature = temperature;
+  if (opts.maxTokens) options.num_predict = opts.maxTokens;
+  if (Object.keys(options).length) body.options = options;
+
+  let res;
+  try {
+    res = await fetch(`${OLLAMA_URL}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  } catch (err) {
+    console.error('[ollama] fetch failed — is `ollama serve` running and reachable?', err);
+    if (activeTabId) chrome.tabs.sendMessage(activeTabId, { type: 'PIPELINE_ERROR', message: `Could not reach Ollama at ${OLLAMA_URL}. Is it running?` }).catch(() => {});
+    return '';
+  }
+
+  // read as text first — an empty/truncated body throws an opaque "Unexpected
+  // end of JSON input" from res.json() with no clue what actually came back.
+  const bodyText = await res.text();
+
+  if (!res.ok) {
+    console.error(`[ollama] HTTP ${res.status} —`, bodyText.slice(0, 500));
+    if (activeTabId) chrome.tabs.sendMessage(activeTabId, { type: 'PIPELINE_ERROR', message: `Ollama HTTP ${res.status}: ${bodyText.slice(0, 200)}` }).catch(() => {});
+    return '';
+  }
+
+  if (!bodyText) {
+    // empty body almost always means the connection was cut before the model
+    // finished generating — usually the model is too slow for the prompt/hardware.
+    console.error('[ollama] empty response body — the request likely timed out or was interrupted mid-generation. Try a smaller/faster model.');
+    if (activeTabId) chrome.tabs.sendMessage(activeTabId, { type: 'PIPELINE_ERROR', message: 'Ollama returned an empty response — generation likely timed out. Try a smaller/faster local model.' }).catch(() => {});
+    return '';
+  }
+
+  let data;
+  try {
+    data = JSON.parse(bodyText);
+  } catch (err) {
+    console.error('[ollama] non-JSON response body:', bodyText.slice(0, 500));
+    if (activeTabId) chrome.tabs.sendMessage(activeTabId, { type: 'PIPELINE_ERROR', message: 'Ollama returned a malformed response — see service worker console.' }).catch(() => {});
+    return '';
+  }
+
+  if (data.error) {
+    console.error('[ollama] API error:', data.error);
+    if (activeTabId) chrome.tabs.sendMessage(activeTabId, { type: 'PIPELINE_ERROR', message: data.error }).catch(() => {});
+    return '';
+  }
+
+  const raw = (data.message?.content || '').trim();
+  return raw.replace(/```json\s*/g, '').replace(/```\s*/g, '').trim();
+}
+
+// ── Provider dispatch ─────────────────────────────────────────────────────────
+
+async function callLLM(userMessage, systemPrompt, opts = {}) {
+  return LLM_PROVIDER === 'ollama'
+    ? callOllama(userMessage, systemPrompt, opts)
+    : callClaude(userMessage, systemPrompt, opts);
 }
 
 function parseArray(str) {
@@ -555,8 +665,8 @@ async function evaluateClaims(contextText, title, lexicalSummary, lexicalSnapsho
       ? `\n\nClaims already fact-checked this session — do NOT re-evaluate these or close variants:\n- ${checkedList}\n`
       : '';
 
-    // fast Claude call — Serper searches fire immediately after on the returned claims
-    const raw     = await callClaude(
+    // fast LLM call — Serper searches fire immediately after on the returned claims
+    const raw     = await callLLM(
       `${titleContext}Transcript: "${resolvedText}"${alreadyChecked}${lexicalContext}`,
       EVALUATE_PROMPT
     );
@@ -632,14 +742,16 @@ async function groundAndUpdate(contextText, fastResults, title, lexicalSummary, 
           parts.push(`[${idx+1}] ${r.title}${datePart}\n${r.url}\n${r.snippet}`);
         });
         const evidenceBlock = parts.join('\n\n');
-        const raw = await callClaude(
+        const raw = await callLLM(
           `${titleContext}Transcript: "${resolveDismissivePronouns(contextText, dominantSpeaker, opponentName)}"\n\nClaim: "${fastResult.claim}"\nFast verdict: ${fastResult.verdict}\n\nWeb search evidence:\n${evidenceBlock}${lexicalContext}`,
           GROUNDED_PROMPT,
           // Grounded pass runs on Sonnet with the re-judge prompt: independently
           // re-evaluates instead of deferring to the fast verdict. Benchmarking
           // showed this captures ~80% of a full-Sonnet accuracy gain while the
           // fast pass stays on Haiku (low live latency). Sonnet needs the larger
-          // token budget and temperature omitted.
+          // token budget and temperature omitted. When LLM_PROVIDER is 'ollama'
+          // callOllama ignores the Anthropic-only `model` override and just uses
+          // the one configured model for both passes.
           { model: MODEL_SONNET, maxTokens: 4096, temperature: null }
         );
         const parsed = parseArray(raw);
@@ -828,15 +940,27 @@ async function startFactCheck() {
   if (isCapturing) return;
 
   await loadKeys();
-  if (!ANTHROPIC_KEY) {
-    throw new Error('Anthropic API key not set. Please enter it in the extension popup.');
+  if (LLM_PROVIDER === 'ollama') {
+    if (!OLLAMA_MODEL) {
+      throw new Error('Ollama model not set. Please enter it in the extension popup.');
+    }
+    // warm up the local model — first request after `ollama serve` starts pays a model-load cost
+    fetch(`${OLLAMA_URL}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: OLLAMA_MODEL, stream: false, messages: [{ role: 'user', content: 'hi' }] }),
+    }).catch(() => {}); // fire and forget — don't wait, don't care about response
+  } else {
+    if (!ANTHROPIC_KEY) {
+      throw new Error('Anthropic API key not set. Please enter it in the extension popup.');
+    }
+    // warm up Vercel serverless functions — prevents cold start on first transcript window
+    fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-api-key': ANTHROPIC_KEY, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
+      body: JSON.stringify({ model: 'claude-haiku-4-5-20251001', max_tokens: 1, messages: [{ role: 'user', content: 'hi' }] }),
+    }).catch(() => {}); // fire and forget — don't wait, don't care about response
   }
-  // warm up Vercel serverless functions — prevents cold start on first transcript window
-  fetch('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-api-key': ANTHROPIC_KEY, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
-    body: JSON.stringify({ model: 'claude-haiku-4-5-20251001', max_tokens: 1, messages: [{ role: 'user', content: 'hi' }] }),
-  }).catch(() => {}); // fire and forget — don't wait, don't care about response
   fetch(`${BACKEND_URL}/api/serper`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -861,7 +985,20 @@ async function startFactCheck() {
     });
   });
 
-  const response = await chrome.runtime.sendMessage({ type: 'START_CAPTURE', streamId, language: TRANSCRIPT_LANGUAGE });
+  // the offscreen document can take a moment to finish loading and register its
+  // message listener after chrome.offscreen.createDocument() resolves — retry
+  // past the "Receiving end does not exist" race instead of failing outright.
+  let response;
+  const captureMsg = { type: 'START_CAPTURE', streamId, language: TRANSCRIPT_LANGUAGE };
+  for (let attempt = 0; ; attempt++) {
+    try {
+      response = await chrome.runtime.sendMessage(captureMsg);
+      break;
+    } catch (err) {
+      if (attempt >= 6) throw err;
+      await new Promise(r => setTimeout(r, 200));
+    }
+  }
   if (!response?.ok) throw new Error('Failed to start capture: ' + response?.error);
 
   // reset BEFORE sending START_FACTCHECK — transcripts arrive immediately after

@@ -1,12 +1,17 @@
 // popup.js
 
-const toggleBtn   = document.getElementById('toggleBtn');
-const statusEl    = document.getElementById('status');
-const anthropicEl = document.getElementById('anthropicKey');
-const keyHint     = document.getElementById('keyHint');
-const keysSection = document.getElementById('keysSection');
-const languageEl  = document.getElementById('languageSelect');
-const langFlagEl  = document.getElementById('langFlag');
+const toggleBtn      = document.getElementById('toggleBtn');
+const statusEl       = document.getElementById('status');
+const anthropicEl    = document.getElementById('anthropicKey');
+const keyHint        = document.getElementById('keyHint');
+const keysSection    = document.getElementById('keysSection');
+const languageEl     = document.getElementById('languageSelect');
+const langFlagEl     = document.getElementById('langFlag');
+const providerEl     = document.getElementById('providerSelect');
+const anthropicField = document.getElementById('anthropicField');
+const ollamaField    = document.getElementById('ollamaField');
+const ollamaUrlEl    = document.getElementById('ollamaUrl');
+const ollamaModelEl  = document.getElementById('ollamaModel');
 
 const LANG_FLAGS = {
   en: '🇺🇸', es: '🇪🇸', fr: '🇫🇷', de: '🇩🇪', it: '🇮🇹',
@@ -20,12 +25,33 @@ function updateFlag() {
 
 let isActive = false;
 
-// ── Load saved key and language ───────────────────────────────────────────────
+// ── Load saved provider config and language ───────────────────────────────────
 
-chrome.storage.local.get(['anthropicKey', 'transcriptLanguage'], (data) => {
-  if (data.anthropicKey) { anthropicEl.value = data.anthropicKey; anthropicEl.classList.add('saved'); }
-  if (data.transcriptLanguage) languageEl.value = data.transcriptLanguage;
-  updateFlag();
+chrome.storage.local.get(
+  ['anthropicKey', 'transcriptLanguage', 'llmProvider', 'ollamaUrl', 'ollamaModel'],
+  (data) => {
+    if (data.anthropicKey) { anthropicEl.value = data.anthropicKey; anthropicEl.classList.add('saved'); }
+    if (data.transcriptLanguage) languageEl.value = data.transcriptLanguage;
+    providerEl.value    = data.llmProvider || 'anthropic';
+    ollamaUrlEl.value   = data.ollamaUrl   || 'http://localhost:11434';
+    ollamaModelEl.value = data.ollamaModel || '';
+    updateProviderFields();
+    updateFlag();
+    updateHint();
+  }
+);
+
+// ── Provider toggle ───────────────────────────────────────────────────────────
+
+function updateProviderFields() {
+  const isOllama = providerEl.value === 'ollama';
+  anthropicField.style.display = isOllama ? 'none' : 'flex';
+  ollamaField.style.display    = isOllama ? 'flex' : 'none';
+}
+
+providerEl.addEventListener('change', () => {
+  chrome.storage.local.set({ llmProvider: providerEl.value });
+  updateProviderFields();
   updateHint();
 });
 
@@ -38,6 +64,16 @@ anthropicEl.addEventListener('change', () => {
   updateHint();
 });
 
+// ── Save Ollama config on change ──────────────────────────────────────────────
+
+ollamaUrlEl.addEventListener('change', () => {
+  chrome.storage.local.set({ ollamaUrl: ollamaUrlEl.value.trim() || 'http://localhost:11434' });
+});
+ollamaModelEl.addEventListener('input', () => updateHint());
+ollamaModelEl.addEventListener('change', () => {
+  chrome.storage.local.set({ ollamaModel: ollamaModelEl.value.trim() });
+});
+
 // ── Save language on change ───────────────────────────────────────────────────
 
 languageEl.addEventListener('change', () => {
@@ -46,6 +82,19 @@ languageEl.addEventListener('change', () => {
 });
 
 function updateHint() {
+  if (providerEl.value === 'ollama') {
+    if (!ollamaModelEl.value.trim()) {
+      keyHint.textContent = 'Enter the Ollama model name to start (e.g. llama3.1).';
+      keyHint.className = 'key-hint';
+      toggleBtn.disabled = isActive ? false : true;
+    } else {
+      keyHint.textContent = 'Using local Ollama — make sure `ollama serve` is running.';
+      keyHint.className = 'key-hint ok';
+      toggleBtn.disabled = false;
+    }
+    return;
+  }
+
   if (!anthropicEl.value.trim()) {
     keyHint.textContent = 'Enter your Anthropic API key to start.';
     keyHint.className = 'key-hint';
@@ -82,14 +131,29 @@ toggleBtn.addEventListener('click', async () => {
     return;
   }
 
-  const anthropicKey = anthropicEl.value.trim();
-  if (!anthropicKey) {
-    keyHint.textContent = 'Please enter your Anthropic API key.';
-    keyHint.className   = 'key-hint error';
-    return;
+  const provider = providerEl.value;
+  const config   = { llmProvider: provider, transcriptLanguage: languageEl.value };
+
+  if (provider === 'ollama') {
+    const ollamaModel = ollamaModelEl.value.trim();
+    if (!ollamaModel) {
+      keyHint.textContent = 'Please enter the Ollama model name.';
+      keyHint.className   = 'key-hint error';
+      return;
+    }
+    config.ollamaModel = ollamaModel;
+    config.ollamaUrl   = ollamaUrlEl.value.trim() || 'http://localhost:11434';
+  } else {
+    const anthropicKey = anthropicEl.value.trim();
+    if (!anthropicKey) {
+      keyHint.textContent = 'Please enter your Anthropic API key.';
+      keyHint.className   = 'key-hint error';
+      return;
+    }
+    config.anthropicKey = anthropicKey;
   }
 
-  await new Promise(r => chrome.storage.local.set({ anthropicKey, transcriptLanguage: languageEl.value }, r));
+  await new Promise(r => chrome.storage.local.set(config, r));
 
   chrome.runtime.sendMessage({ type: 'START_FACTCHECK' }, (res) => {
     if (res?.ok) {

@@ -17,7 +17,9 @@
     "https://fonts.googleapis.com/*",
     "https://fonts.gstatic.com/*",
     "wss://api.deepgram.com/*",
-    "https://intruth-backend.vercel.app/*"
+    "https://intruth-backend.vercel.app/*",
+    "http://localhost:11434/*",
+    "http://127.0.0.1:11434/*"
   ],
 
   "background": {

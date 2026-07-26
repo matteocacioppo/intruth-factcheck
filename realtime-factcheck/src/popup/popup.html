@@ -15,8 +15,21 @@
 
     <div class="keys-section" id="keysSection">
       <div class="key-field">
+        <label class="key-label">AI Provider</label>
+        <select class="key-input key-select" id="providerSelect">
+          <option value="anthropic">Anthropic (cloud)</option>
+          <option value="ollama">Ollama (local)</option>
+        </select>
+      </div>
+      <div class="key-field" id="anthropicField">
         <label class="key-label">Anthropic API Key</label>
         <input class="key-input" id="anthropicKey" type="password" placeholder="sk-ant-..." autocomplete="off"/>
+      </div>
+      <div class="key-field" id="ollamaField" style="display:none;">
+        <label class="key-label">Ollama URL</label>
+        <input class="key-input" id="ollamaUrl" type="text" placeholder="http://localhost:11434" autocomplete="off"/>
+        <label class="key-label" style="margin-top:4px;">Ollama Model</label>
+        <input class="key-input" id="ollamaModel" type="text" placeholder="llama3.1" autocomplete="off"/>
       </div>
       <div class="key-field">
         <label class="key-label">Language</label>
